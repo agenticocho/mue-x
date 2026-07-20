@@ -84,7 +84,9 @@ class MueAgent:
         self.crystallizer = Crystallizer(self.skills_dir, self.memory, self.genome, self.skill_tree)
 
         # ── DNA MUTATION (AST-based for headless mode; Claude Code for LLM) ──
-        self.llm_dna = LLMDNAMutator(self.genome, self.tools, self.memory, self.persona)
+        self.llm_dna = LLMDNAMutator(
+            self.genome, self.tools, self.memory, self.persona, security=self.security
+        )
 
         # ── SELF-REFLECTION ──
         self.reflection = SelfReflection(
