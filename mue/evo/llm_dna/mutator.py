@@ -77,11 +77,12 @@ Return JSON:
     "self_rating": 0.0-1.0
 }}"""
 
-    def __init__(self, genome, power_tools, memory, persona):
+    def __init__(self, genome, power_tools, memory, persona, security=None):
         self.genome = genome
         self.tools = power_tools
         self.memory = memory
         self.persona = persona
+        self.security = security
         self.history: list[LLMMutation] = []
         self.critiques: list[dict] = []
 
@@ -100,7 +101,9 @@ Return JSON:
             return None
 
         # Execute full self-modification pipeline
-        pipeline = SelfModificationPipeline(self.genome.genes_dir)
+        pipeline = SelfModificationPipeline(
+            self.genome.genes_dir, security_guard=self.security, genome=self.genome
+        )
         result = pipeline.run(
             gene_name=gene_name,
             source=source,
