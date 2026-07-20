@@ -3,8 +3,18 @@
 Mutations can introduce infinite loops, os.system("rm -rf /"), or other
 dangerous code. Running gene tests in a subprocess sandbox with timeout
 prevents a rogue gene from taking down the whole agent.
+
+ISOLATION SCOPE (honesty note): This layer runs the gene under test with a
+SANITIZED environment (only PATH/PYTHONPATH/LANG/LC_ALL/TMPDIR/TEMP are passed
+through — API keys, GITHUB_TOKEN, MUE_API_KEY and every other secret in the
+parent process env are stripped) and applies POSIX resource limits (CPU time,
+address space, file size, open files). It does NOT block network egress: gene
+code can still open sockets and make outbound connections. For true network
+isolation use OS-level sandboxing (network namespaces / firewalld / a
+container). Do NOT rely on this class to deny network access.
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -12,6 +22,52 @@ import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+# Environment variables the sandbox subprocess is allowed to see. Everything
+# else (secrets, tokens, credentials) is deliberately withheld — we never copy
+# os.environ wholesale into the gene-under-test process.
+_SANDBOX_ENV_ALLOWLIST = ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TMPDIR", "TEMP")
+
+
+def build_sandbox_env(extra_pythonpath: str = None) -> dict:
+    """Build a sanitized environment dict for sandbox subprocesses.
+
+    Only a small allowlist of benign variables is passed through; secrets such
+    as API keys / GITHUB_TOKEN / MUE_API_KEY are NOT propagated. Optionally
+    prepends ``extra_pythonpath`` (e.g. the sandbox temp dir) onto PYTHONPATH.
+
+    NOTE: this removes secrets from the child env and, together with the
+    resource-limit preamble, bounds CPU/memory/file usage — but it does NOT
+    prevent network access. True network isolation requires OS-level sandboxing.
+    """
+    env: dict[str, str] = {}
+    for key in _SANDBOX_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    if extra_pythonpath:
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            extra_pythonpath + os.pathsep + existing if existing else extra_pythonpath
+        )
+    return env
+
+
+# Prepended to the top of every generated test script. Bounds the gene under
+# test on POSIX systems; wrapped in try/except so non-POSIX platforms (where the
+# `resource` module or specific limits are unavailable) degrade gracefully.
+# NOTE: these limits bound CPU/memory/file size only — they do NOT block network.
+RESOURCE_LIMIT_PREAMBLE = (
+    "try:\n"
+    "    import resource\n"
+    "    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))\n"
+    "    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))\n"
+    "    resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))\n"
+    "    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+    "except Exception:\n"
+    "    pass\n"
+)
 
 
 @dataclass
@@ -61,8 +117,10 @@ class GeneSandbox:
         try:
             gene_file.write_text(source, encoding="utf-8")
 
-            # Build a test script that imports and exercises the gene
-            test_code = f'''
+            # Build a test script that imports and exercises the gene.
+            # RESOURCE_LIMIT_PREAMBLE bounds CPU/memory/file/fd usage (POSIX);
+            # it does NOT block network access — see module docstring.
+            test_code = RESOURCE_LIMIT_PREAMBLE + f'''
 import sys
 import os
 sys.path.insert(0, r"{tmpdir}")
@@ -96,12 +154,14 @@ sys.exit(0)
 '''
             test_file.write_text(test_code, encoding="utf-8")
 
-            # Run in subprocess with timeout
+            # Run in subprocess with timeout under a SANITIZED environment:
+            # parent-process secrets (API keys, tokens) are NOT propagated.
             proc = subprocess.run(
                 [sys.executable, str(test_file)],
                 capture_output=True, text=True,
                 timeout=min(self.timeout, self.MAX_TIMEOUT),
                 cwd=str(tmpdir),
+                env=build_sandbox_env(extra_pythonpath=str(tmpdir)),
             )
 
             duration = (time.perf_counter() - start) * 1000

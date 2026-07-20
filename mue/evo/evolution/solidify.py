@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from mue.evo.dna.genome import _atomic_write_text
+
 
 class Solidifier:
     """Validates and persists evolutionary changes."""
@@ -63,7 +65,7 @@ class Solidifier:
         # Gate 5: Write and attempt import
         gene_path = self.genome.genes_dir / f"{gene_name}.py"
         try:
-            gene_path.write_text(new_source, encoding="utf-8")
+            _atomic_write_text(gene_path, new_source)
         except Exception as e:
             return False, f"WRITE: Could not write gene file: {e}"
 
@@ -77,7 +79,7 @@ class Solidifier:
 
         old_source = self.rollback_snapshots[gene_name]
         gene_path = self.genome.genes_dir / f"{gene_name}.py"
-        gene_path.write_text(old_source, encoding="utf-8")
+        _atomic_write_text(gene_path, old_source)
 
         # Update genome
         self.genome.mutate_gene(gene_name, old_source, reason="rollback")
