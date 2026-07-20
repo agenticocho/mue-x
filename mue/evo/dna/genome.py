@@ -13,12 +13,41 @@ agent's core — the genes that control evolution itself must remain trustworthy
 import ast
 import hashlib
 import json
+import re
 import sys
+import warnings
 import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+# ═══════════════════════════════════════════════════════════════
+# GENE NAME SANITIZATION — Prevent path traversal in write paths
+# ═══════════════════════════════════════════════════════════════
+GENE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class InvalidGeneNameError(ValueError):
+    """Raised when a gene name is not a safe identifier / could escape genes_dir."""
+    pass
+
+
+def validate_gene_name(name: str) -> None:
+    """Reject gene names that could escape genes_dir via path traversal.
+
+    A safe gene name is a Python-identifier-like token; this blocks '..', '/',
+    '\\', spaces, and absolute paths so `genes_dir / f"{name}.py"` cannot
+    resolve outside genes_dir.
+    """
+    if not isinstance(name, str) or not name:
+        raise InvalidGeneNameError(f"Invalid gene name: {name!r} (empty/non-str)")
+    if not GENE_NAME_RE.match(name):
+        raise InvalidGeneNameError(
+            f"Invalid gene name: {name!r} (must match {GENE_NAME_RE.pattern}; "
+            f"rejects '..', '/', '\\', spaces, absolute paths)"
+        )
+
 
 # ═══════════════════════════════════════════════════════════════
 # KERNEL INTEGRITY — Files that must NOT be silently mutated
@@ -47,6 +76,7 @@ class Gene:
 
     @classmethod
     def from_file(cls, path: Path) -> "Gene":
+        validate_gene_name(path.stem)
         content = path.read_text(encoding="utf-8")
         h = hashlib.sha256(content.encode()).hexdigest()[:16]
         try:
@@ -63,6 +93,7 @@ class Gene:
 
     @classmethod
     def from_source(cls, name: str, source: str, save_dir: Path) -> "Gene":
+        validate_gene_name(name)
         save_dir.mkdir(parents=True, exist_ok=True)
         path = save_dir / f"{name}.py"
         path.write_text(source, encoding="utf-8")
@@ -130,6 +161,7 @@ class Genome:
 
     def is_kernel_intact(self, gene_name: str) -> bool:
         """Check if a specific gene's hash matches the sealed kernel hash."""
+        validate_gene_name(gene_name)
         if gene_name not in KERNEL_FILES:
             return True  # Non-kernel genes aren't protected
         if gene_name not in KERNEL_HASHES:
@@ -147,6 +179,14 @@ class Genome:
         # M1 FIX: Don't clear before scanning — only remove genes whose files vanished
         scanned_names: set[str] = set()
         for py_file in self.genes_dir.rglob("*.py"):
+            try:
+                validate_gene_name(py_file.stem)
+            except InvalidGeneNameError:
+                warnings.warn(
+                    f"Skipping gene file with unsafe name: {py_file.name}",
+                    stacklevel=2,
+                )
+                continue
             gene = Gene.from_file(py_file)
             self.genes[gene.name] = gene
             scanned_names.add(gene.name)
@@ -175,12 +215,14 @@ class Genome:
         return len(scanned_names)
 
     def add_gene(self, name: str, source: str) -> Gene:
+        validate_gene_name(name)
         gene = Gene.from_source(name, source, self.genes_dir)
         self.genes[name] = gene
         self._log_event("gene_added", {"name": name, "hash": gene.content_hash})
         return gene
 
     def remove_gene(self, name: str) -> bool:
+        validate_gene_name(name)
         if name not in self.genes:
             return False
         gene = self.genes[name]
@@ -197,6 +239,7 @@ class Genome:
         before mutation. If the file has been tampered with outside the approved
         path, mutation is rejected unless force=True.
         """
+        validate_gene_name(name)
         old_hash = None
         old_mutation_count = 0
         old_fitness = 0.0

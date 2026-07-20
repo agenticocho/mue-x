@@ -13,6 +13,8 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from .genome import validate_gene_name
+
 
 @dataclass
 class SandboxResult:
@@ -51,6 +53,7 @@ class GeneSandbox:
         Writes the gene to a temp file, runs `python -c "import <gene>"`
         in a subprocess with timeout. Catches fatal errors.
         """
+        validate_gene_name(gene_name)
         start = time.perf_counter()
 
         # Write gene to temp file
