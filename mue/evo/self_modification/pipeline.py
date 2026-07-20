@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from ..dna.genome import validate_gene_name
+
 
 @dataclass
 class PipelineStage:
@@ -208,6 +210,7 @@ class SelfModificationPipeline:
     def _stage_backup(self, result: PipelineResult) -> PipelineStage:
         """Stage 0: Create a backup copy of the current gene file."""
         t0 = time.time()
+        validate_gene_name(result.gene_name)
         gene_path = self.genes_dir / f"{result.gene_name}.py"
 
         if not gene_path.exists():
@@ -535,6 +538,7 @@ except Exception as e:
         """Stage 5: Write the new source code to the actual gene file."""
         t0 = time.time()
 
+        validate_gene_name(result.gene_name)
         gene_path = self.genes_dir / f"{result.gene_name}.py"
 
         try:
@@ -570,6 +574,7 @@ except Exception as e:
         """Restore the original source from backup."""
         if result.backup_path and Path(result.backup_path).exists():
             try:
+                validate_gene_name(result.gene_name)
                 gene_path = self.genes_dir / f"{result.gene_name}.py"
                 gene_path.write_text(result.source_before, encoding="utf-8")
                 # Also mark the rollback

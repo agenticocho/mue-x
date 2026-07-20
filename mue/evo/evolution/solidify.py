@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from ..dna.genome import validate_gene_name
+
 
 class Solidifier:
     """Validates and persists evolutionary changes."""
@@ -31,6 +33,8 @@ class Solidifier:
 
         Returns (is_valid, reason).
         """
+        validate_gene_name(gene_name)
+
         # Gate 1: AST parsing
         try:
             tree = ast.parse(new_source)
@@ -72,6 +76,7 @@ class Solidifier:
 
     def rollback(self, gene_name: str) -> bool:
         """Restore a gene to its pre-mutation state."""
+        validate_gene_name(gene_name)
         if gene_name not in self.rollback_snapshots:
             return False
 
