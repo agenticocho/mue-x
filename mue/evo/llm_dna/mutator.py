@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..self_modification import SelfModificationPipeline, PipelineResult
+from .local_adapter import llm_call_from_config
 
 
 @dataclass
@@ -77,19 +78,26 @@ Return JSON:
     "self_rating": 0.0-1.0
 }}"""
 
-    def __init__(self, genome, power_tools, memory, persona):
+    def __init__(self, genome, power_tools, memory, persona, llm_call: callable = None):
         self.genome = genome
         self.tools = power_tools
         self.memory = memory
         self.persona = persona
+        # Default LLM seam: explicit callable, else env-configured local adapter,
+        # else None (standalone AST-only mode stays model-free).
+        self.default_llm_call = llm_call or llm_call_from_config()
         self.history: list[LLMMutation] = []
         self.critiques: list[dict] = []
 
-    def improve_gene(self, gene_name: str, llm_call: callable) -> Optional[LLMMutation]:
+    def improve_gene(self, gene_name: str, llm_call: callable = None) -> Optional[LLMMutation]:
         """Send a gene through the full self-modification pipeline.
 
-        llm_call: function(prompt, system_prompt, json_mode) -> dict
+        llm_call: function(prompt, system_prompt, json_mode) -> dict. If omitted,
+        falls back to self.default_llm_call; if still None, no-op (returns None).
         """
+        llm_call = llm_call or self.default_llm_call
+        if llm_call is None:
+            return None
         if gene_name not in self.genome.genes:
             return None
 
@@ -151,8 +159,11 @@ Return JSON:
         mutation.applied = False
         return True
 
-    def self_critique(self, llm_call: callable) -> dict:
+    def self_critique(self, llm_call: callable = None) -> dict:
         """The agent critically evaluates its own performance and decides what to change."""
+        llm_call = llm_call or self.default_llm_call
+        if llm_call is None:
+            return {}
         recent = self.tools.history[-20:] if self.tools.history else []
         actions = "\n".join(
             f"- [{r.tool}] {'OK' if r.success else 'FAIL'}: {str(r.output)[:200]}"
@@ -182,8 +193,11 @@ Return JSON:
         except Exception:
             return {}
 
-    def improve_all_eligible(self, llm_call: callable) -> list[LLMMutation]:
+    def improve_all_eligible(self, llm_call: callable = None) -> list[LLMMutation]:
         """Try to improve all genes that aren't protected."""
+        llm_call = llm_call or self.default_llm_call
+        if llm_call is None:
+            return []
         results = []
         protected = {"mutator", "genome", "inspector", "solidify", "__init__"}
 
