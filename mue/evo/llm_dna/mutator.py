@@ -12,6 +12,7 @@ Each mutation passes through every gate. Failure at any stage after
 LLM rewrite triggers automatic rollback and analysis.
 """
 
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,7 +122,7 @@ Return JSON:
             source_before=source,
             source_after=result.source_after if result.success else source,
             llm_reasoning=getattr(result, "llm_reasoning", ""),
-            llm_model="kimi-k2.6",
+            llm_model=os.environ.get("MUE_MODEL", ""),
             confidence=0.8 if result.success else 0.0,
             validated=result.success,
             applied=result.success,

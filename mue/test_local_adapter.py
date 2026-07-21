@@ -1,7 +1,8 @@
-"""Tests for the local llama-server / OpenAI-compatible adapter.
+"""Tests for the generic OpenAI-compatible local LLM adapter.
 
-NO NETWORK: urllib.request.urlopen is monkeypatched in every test. Runnable
-directly (`python mue/test_local_adapter.py`) or via pytest.
+NO NETWORK, NO MODEL, NO SERVER: every test monkeypatches
+urllib.request.urlopen. Runnable directly (`python mue/test_local_adapter.py`)
+or via pytest.
 """
 
 import json
@@ -15,6 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import mue.evo.llm_dna.local_adapter as la
+
+MODEL = "test-model"  # generic placeholder — no real model, never downloaded.
+BASE_URL = "http://127.0.0.1:8080/v1"
 
 
 class _FakeResp:
@@ -62,8 +66,7 @@ def test_valid_json_returns_dict_and_builds_request():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b",
-                                    api_key="", timeout=10)
+        llm_call = la.make_llm_call(BASE_URL, MODEL, api_key="", timeout=10)
         out = llm_call(prompt="improve this", system="you are mue", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -73,6 +76,10 @@ def test_valid_json_returns_dict_and_builds_request():
     assert out.get("confidence") == 0.9, out
     assert "chat/completions" in captured["url"], captured["url"]
     assert "response_format" in captured["data"], captured["data"]
+    body = json.loads(captured["data"])
+    assert body["model"] == MODEL, body
+    assert body["max_tokens"] == 4096, body
+    assert body["temperature"] == 0.4, body
     # No API key -> no Authorization header.
     assert not any(k.lower() == "authorization" for k in captured["headers"])
 
@@ -86,14 +93,83 @@ def test_api_key_sets_bearer_header():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b",
-                                    api_key="secret-token")
+        llm_call = la.make_llm_call(BASE_URL, MODEL, api_key="secret-token")
         llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
 
     auth = {k.lower(): v for k, v in captured["headers"].items()}.get("authorization")
     assert auth == "Bearer secret-token", captured["headers"]
+
+
+def test_json_mode_body_includes_response_format():
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["data"] = req.data.decode()
+        return _FakeResp(_valid_body())
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+
+    body = json.loads(captured["data"])
+    assert body.get("response_format") == {"type": "json_object"}, body
+
+
+def test_reasoning_effort_passed_through_when_set():
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["data"] = req.data.decode()
+        return _FakeResp(_valid_body())
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL, reasoning_effort="high")
+        llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+
+    body = json.loads(captured["data"])
+    assert body.get("reasoning_effort") == "high", body
+
+
+def test_reasoning_effort_absent_by_default():
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["data"] = req.data.decode()
+        return _FakeResp(_valid_body())
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+
+    body = json.loads(captured["data"])
+    assert "reasoning_effort" not in body, body
+
+
+def test_empty_model_raises_value_error():
+    raised = False
+    try:
+        la.make_llm_call(BASE_URL, "")
+    except ValueError:
+        raised = True
+    assert raised, "make_llm_call(model='') must raise ValueError"
+
+    raised_none = False
+    try:
+        la.make_llm_call(BASE_URL, None)
+    except ValueError:
+        raised_none = True
+    assert raised_none, "make_llm_call(model=None) must raise ValueError"
 
 
 def test_malformed_content_returns_empty_dict():
@@ -103,7 +179,7 @@ def test_malformed_content_returns_empty_dict():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -118,11 +194,26 @@ def test_json_embedded_in_prose_is_extracted():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
     assert out.get("modified_source", "").startswith("def g"), out
+
+
+def test_fenced_json_block_is_extracted():
+    def fake_urlopen(req, timeout=None):
+        inner = 'Sure:\n```json\n{"modified_source": "def h():\\n    return 3\\n"}\n```\n'
+        body = json.dumps({"choices": [{"message": {"content": inner}}]}).encode()
+        return _FakeResp(body)
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        out = llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+    assert out.get("modified_source", "").startswith("def h"), out
 
 
 def test_http_error_returns_empty_dict():
@@ -131,7 +222,7 @@ def test_http_error_returns_empty_dict():
 
     original = _install_urlopen(fake_err)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -144,7 +235,20 @@ def test_url_error_returns_empty_dict():
 
     original = _install_urlopen(fake_err)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        out = llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+    assert out == {}, out
+
+
+def test_timeout_returns_empty_dict():
+    def fake_err(req, timeout=None):
+        raise TimeoutError("timed out")
+
+    original = _install_urlopen(fake_err)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -157,7 +261,23 @@ def test_truncated_response_body_returns_empty_dict():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        out = llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+    assert out == {}, out
+
+
+def test_truncated_content_json_returns_empty_dict():
+    # Valid envelope, but the model's content is an unbalanced/truncated JSON object.
+    def fake_urlopen(req, timeout=None):
+        inner = '{"modified_source": "def z():'  # never closed
+        body = json.dumps({"choices": [{"message": {"content": inner}}]}).encode()
+        return _FakeResp(body)
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -170,7 +290,7 @@ def test_non_200_status_returns_empty_dict():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=True)
     finally:
         urllib.request.urlopen = original
@@ -184,7 +304,7 @@ def test_non_json_mode_wraps_content():
 
     original = _install_urlopen(fake_urlopen)
     try:
-        llm_call = la.make_llm_call("http://127.0.0.1:8080/v1", "bonsai-27b")
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
         out = llm_call(prompt="x", json_mode=False)
     finally:
         urllib.request.urlopen = original
@@ -192,31 +312,34 @@ def test_non_json_mode_wraps_content():
 
 
 def _clear_env():
-    for k in ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY",
-              "MUE_TIMEOUT", "MUE_TEMPERATURE", "MUE_MAX_TOKENS"):
+    for k in ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY", "MUE_TIMEOUT",
+              "MUE_TEMPERATURE", "MUE_MAX_TOKENS", "MUE_REASONING_EFFORT"):
         os.environ.pop(k, None)
 
 
-def test_config_none_when_unset():
+def test_config_none_when_model_unset():
     saved = {k: os.environ.get(k) for k in
-             ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY",
-              "MUE_TIMEOUT", "MUE_TEMPERATURE", "MUE_MAX_TOKENS")}
+             ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY", "MUE_TIMEOUT",
+              "MUE_TEMPERATURE", "MUE_MAX_TOKENS", "MUE_REASONING_EFFORT")}
     _clear_env()
     try:
+        # Even with a base URL set, no model means no LLM (model-free standalone).
+        os.environ["MUE_BASE_URL"] = BASE_URL
         assert la.llm_call_from_config() is None
     finally:
+        _clear_env()
         for k, v in saved.items():
             if v is not None:
                 os.environ[k] = v
 
 
-def test_config_callable_when_set():
+def test_config_callable_when_model_set():
     saved = {k: os.environ.get(k) for k in
-             ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY",
-              "MUE_TIMEOUT", "MUE_TEMPERATURE", "MUE_MAX_TOKENS")}
+             ("MUE_BASE_URL", "MUE_MODEL", "MUE_API_KEY", "MUE_TIMEOUT",
+              "MUE_TEMPERATURE", "MUE_MAX_TOKENS", "MUE_REASONING_EFFORT")}
     _clear_env()
-    os.environ["MUE_BASE_URL"] = "http://127.0.0.1:8080/v1"
-    os.environ["MUE_MODEL"] = "bonsai-27b"
+    os.environ["MUE_BASE_URL"] = BASE_URL
+    os.environ["MUE_MODEL"] = MODEL
     try:
         fn = la.llm_call_from_config()
         assert callable(fn)
@@ -242,8 +365,8 @@ def test_bad_numeric_env_falls_back_to_defaults():
     saved = {k: os.environ.get(k) for k in
              ("MUE_BASE_URL", "MUE_MODEL", "MUE_TIMEOUT")}
     _clear_env()
-    os.environ["MUE_BASE_URL"] = "http://127.0.0.1:8080/v1"
-    os.environ["MUE_MODEL"] = "bonsai-27b"
+    os.environ["MUE_BASE_URL"] = BASE_URL
+    os.environ["MUE_MODEL"] = MODEL
     os.environ["MUE_TIMEOUT"] = "not-a-number"
     try:
         fn = la.llm_call_from_config()
@@ -253,6 +376,47 @@ def test_bad_numeric_env_falls_back_to_defaults():
         for k, v in saved.items():
             if v is not None:
                 os.environ[k] = v
+
+
+def test_adversarial_modified_source_is_returned_verbatim():
+    """The adapter does NOT filter code — it faithfully returns whatever the
+    model proposes. Safety filtering is the pipeline's job, not the adapter's.
+    """
+    danger = "import os\nos.system('id')\n"
+
+    def fake_urlopen(req, timeout=None):
+        inner = json.dumps({"modified_source": danger, "confidence": 0.99})
+        body = json.dumps({"choices": [{"message": {"content": inner}}]}).encode()
+        return _FakeResp(body)
+
+    original = _install_urlopen(fake_urlopen)
+    try:
+        llm_call = la.make_llm_call(BASE_URL, MODEL)
+        out = llm_call(prompt="x", json_mode=True)
+    finally:
+        urllib.request.urlopen = original
+    assert out.get("modified_source") == danger, out
+
+
+def test_dangerous_call_flagged_by_ast_check_if_available():
+    """IF the AST dangerous-call check is importable on this branch, prove it
+    flags the adversarial source the adapter passes through.
+
+    NOTE: `_find_dangerous_calls` lives on a DIFFERENT unmerged branch
+    (the AST-dangerous-call-check work), not on this one. When it is not
+    importable here, this test is SKIPPED — the adapter alone does NOT prove the
+    write-path AST check runs. That integration proof belongs to the other branch.
+    """
+    try:
+        from mue.evo.evolution.solidify import _find_dangerous_calls
+    except (ImportError, AttributeError):
+        print("  SKIP test_dangerous_call_flagged_by_ast_check_if_available: "
+              "_find_dangerous_calls not on this branch (integration proof runs elsewhere)")
+        return
+
+    danger = "import os\nos.system('id')\n"
+    findings = _find_dangerous_calls(danger)
+    assert findings, "AST check should flag os.system(...) in the adversarial source"
 
 
 if __name__ == "__main__":
