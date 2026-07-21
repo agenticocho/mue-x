@@ -13,14 +13,40 @@ agent's core — the genes that control evolution itself must remain trustworthy
 import ast
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import warnings
 import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically: temp file in same dir, fsync, os.replace.
+
+    A crash mid-write can never leave a partial/corrupt file at ``path``:
+    the content is fully written and fsync'd to a sibling temp file, then
+    atomically renamed over the target. The temp file is cleaned up on error.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 # ═══════════════════════════════════════════════════════════════
 # GENE NAME SANITIZATION — Prevent path traversal in write paths
@@ -103,7 +129,7 @@ class Gene:
         validate_gene_name(name)
         save_dir.mkdir(parents=True, exist_ok=True)
         path = save_dir / f"{name}.py"
-        path.write_text(source, encoding="utf-8")
+        _atomic_write_text(path, source)
         return cls.from_file(path)
 
 
@@ -287,7 +313,7 @@ class Genome:
         """Register a validated gene combination."""
         self.capsules[capsule.name] = capsule
         caps_path = self.capsules_dir / f"{capsule.name}.json"
-        caps_path.write_text(json.dumps({
+        _atomic_write_text(caps_path, json.dumps({
             "name": capsule.name,
             "description": capsule.description,
             "gene_names": capsule.gene_names,
