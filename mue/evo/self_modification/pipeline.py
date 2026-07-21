@@ -554,6 +554,17 @@ except Exception as e:
                     error=f"Security guard blocked write to {gene_path}"
                 )
 
+            # AST dangerous-call gate: never write code that invokes shell/exec
+            # primitives. Failing here (before any write) triggers rollback.
+            from mue.evo.evolution.solidify import _find_dangerous_calls
+            violations = _find_dangerous_calls(result.source_after)
+            if violations:
+                return PipelineStage(
+                    name="replace", passed=False,
+                    error="rejected dangerous calls: " + "; ".join(violations),
+                    duration_ms=(time.time() - t0) * 1000,
+                )
+
             _atomic_write_text(gene_path, result.source_after)
 
             # S7 FIX: Update genome stats so mutation counts and fitness stay accurate
