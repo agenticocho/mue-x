@@ -79,7 +79,7 @@ Return JSON:
     "self_rating": 0.0-1.0
 }}"""
 
-    def __init__(self, genome, power_tools, memory, persona, llm_call: callable = None):
+    def __init__(self, genome, power_tools, memory, persona, llm_call: callable = None, security=None):
         self.genome = genome
         self.tools = power_tools
         self.memory = memory
@@ -87,6 +87,7 @@ Return JSON:
         # Default LLM seam: explicit callable, else env-configured local adapter,
         # else None (standalone AST-only mode stays model-free).
         self.default_llm_call = llm_call or llm_call_from_config()
+        self.security = security
         self.history: list[LLMMutation] = []
         self.critiques: list[dict] = []
 
@@ -109,7 +110,9 @@ Return JSON:
             return None
 
         # Execute full self-modification pipeline
-        pipeline = SelfModificationPipeline(self.genome.genes_dir)
+        pipeline = SelfModificationPipeline(
+            self.genome.genes_dir, security_guard=self.security, genome=self.genome
+        )
         result = pipeline.run(
             gene_name=gene_name,
             source=source,

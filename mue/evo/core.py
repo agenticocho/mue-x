@@ -100,7 +100,7 @@ class MueAgent:
         # standalone evolution stays AST-only/model-free in that case.
         self.llm_dna = LLMDNAMutator(
             self.genome, self.tools, self.memory, self.persona,
-            llm_call=llm_call_from_config(),
+            llm_call=llm_call_from_config(), security=self.security,
         )
 
         # ── SELF-REFLECTION ──
