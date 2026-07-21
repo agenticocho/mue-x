@@ -30,7 +30,7 @@ from .personality import EmotionalState, Persona
 from .evolution import EvolutionLoop, SignalDetector
 from .absorption import GitHubMiner
 from .powers import PowerTools
-from .llm_dna import LLMDNAMutator
+from .llm_dna import LLMDNAMutator, llm_call_from_config
 from .security import SecurityGuard
 from .self_reflection import SelfReflection
 # Lazy: SelfModificationPipeline, PluginCreator only needed in MCP mode
@@ -84,7 +84,12 @@ class MueAgent:
         self.crystallizer = Crystallizer(self.skills_dir, self.memory, self.genome, self.skill_tree)
 
         # ── DNA MUTATION (AST-based for headless mode; Claude Code for LLM) ──
-        self.llm_dna = LLMDNAMutator(self.genome, self.tools, self.memory, self.persona)
+        # llm_call_from_config() returns None if no local endpoint is configured —
+        # standalone evolution stays AST-only/model-free in that case.
+        self.llm_dna = LLMDNAMutator(
+            self.genome, self.tools, self.memory, self.persona,
+            llm_call=llm_call_from_config(),
+        )
 
         # ── SELF-REFLECTION ──
         self.reflection = SelfReflection(
@@ -214,15 +219,36 @@ class MueAgent:
         self.genome.seal_kernel()
 
     def _load_config(self) -> dict:
-        """Load config from mue_config.json if it exists."""
+        """Load config from mue_config.json, then merge local-LLM env vars.
+
+        Env vars override the file. Secrets (MUE_API_KEY) are merged but never
+        printed anywhere.
+        """
+        config: dict = {}
         config_path = self.work_dir / "mue_config.json"
         if config_path.exists():
             try:
                 import json
-                return json.loads(config_path.read_text(encoding="utf-8"))
+                config = json.loads(config_path.read_text(encoding="utf-8"))
             except Exception:
-                pass
-        return {}
+                config = {}
+
+        # Merge local llama-server / OpenAI-compatible env vars (env overrides file).
+        import os
+        env_map = {
+            "MUE_BASE_URL": "llm_base_url",
+            "MUE_MODEL": "llm_model",
+            "MUE_API_KEY": "llm_api_key",
+            "MUE_TIMEOUT": "llm_timeout",
+            "MUE_TEMPERATURE": "llm_temperature",
+            "MUE_MAX_TOKENS": "llm_max_tokens",
+        }
+        for env_name, key in env_map.items():
+            val = os.environ.get(env_name)
+            if val is not None:
+                config[key] = val
+
+        return config
 
     def _load_existing(self):
         """Load existing genes without re-writing files (non-destructive)."""
