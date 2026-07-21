@@ -46,6 +46,18 @@ from .meta import (SelfDiagnosis, CuriosityEngine, ResourceMonitor,
                    CycleAdapter, KnowledgeTransfer)
 
 
+def _env_int(name: str, default: int) -> int:
+    """Read a non-negative int from the environment, falling back on default."""
+    import os
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 class MueAgent:
     """The complete self-evolving AI agent — powered by Claude Code."""
 
@@ -213,16 +225,29 @@ class MueAgent:
                     print(f"  - {v}")
         self.genome.seal_kernel()
 
+        # ── BACKUP GC: bounded retention of accumulated gene backups ──
+        try:
+            self.genome.gc_backups(
+                keep_per_gene=self.config.get("backup_keep", 5),
+                max_age_days=self.config.get("backup_max_age_days", 30),
+            )
+        except Exception:
+            pass
+
     def _load_config(self) -> dict:
         """Load config from mue_config.json if it exists."""
+        config: dict = {}
         config_path = self.work_dir / "mue_config.json"
         if config_path.exists():
             try:
                 import json
-                return json.loads(config_path.read_text(encoding="utf-8"))
+                config = json.loads(config_path.read_text(encoding="utf-8"))
             except Exception:
-                pass
-        return {}
+                config = {}
+        # Backup retention (env-overridable; config file wins if present)
+        config.setdefault("backup_keep", _env_int("MUE_BACKUP_KEEP", 5))
+        config.setdefault("backup_max_age_days", _env_int("MUE_BACKUP_MAX_AGE_DAYS", 30))
+        return config
 
     def _load_existing(self):
         """Load existing genes without re-writing files (non-destructive)."""
