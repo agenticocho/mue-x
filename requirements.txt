@@ -1,5 +1,9 @@
 # MUE-X Core (zero dependencies — stdlib only)
 # The core agent, CLI, and evolution engine work with Python 3.11+ only.
+#
+# Kept for backward compatibility. Preferred install is via pyproject.toml:
+#   pip install -e .          # core only
+#   pip install -e .[api]     # + API server (fastapi/uvicorn)
 
 # Optional: API server (pip install -r requirements.txt)
 fastapi>=0.100.0
