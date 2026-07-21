@@ -9,8 +9,10 @@ Usage:
     python -m mue serve        # Start API server
 """
 
+import os
 import sys
 import json
+import secrets
 import argparse
 from pathlib import Path
 
@@ -72,9 +74,14 @@ def cmd_serve(host: str = "127.0.0.1", port: int = 8791):
         print("uvicorn is required for API mode.")
         print("Install with: pip install fastapi uvicorn")
         sys.exit(1)
+    token = os.environ.get("MUE_API_TOKEN")
+    if not token:
+        token = secrets.token_urlsafe(24)
+        print(f" MUE-X API token (generated): {token}")
+        print(" Use header: Authorization: Bearer <token>")
     try:
         from mue.api import create_app
-        app = create_app()
+        app = create_app(token=token)
     except ImportError as e:
         print(f"FastAPI is required for API mode: {e}")
         print("Install with: pip install fastapi uvicorn")
