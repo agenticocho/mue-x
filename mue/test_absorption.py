@@ -6,9 +6,9 @@ import sys
 sys.path.insert(0, ".")
 
 from pathlib import Path
-from evo.absorption.github_miner import GitHubMiner, AbsorbedPattern
-from evo.dna.genome import Genome
-from evo.memory.lattice import MemoryLattice
+from mue.evo.absorption.github_miner import GitHubMiner, AbsorbedPattern
+from mue.evo.dna.genome import Genome
+from mue.evo.memory.lattice import MemoryLattice
 
 
 def test_local_absorption():
