@@ -13,7 +13,9 @@ agent's core — the genes that control evolution itself must remain trustworthy
 import ast
 import hashlib
 import json
+import re
 import sys
+import time
 import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,6 +27,19 @@ from typing import Any, Callable, Optional
 # ═══════════════════════════════════════════════════════════════
 KERNEL_FILES = {"mutator", "genome", "inspector", "solidify"}
 KERNEL_HASHES: dict[str, str] = {}  # gene_name → sha256_hex
+
+# ═══════════════════════════════════════════════════════════════
+# BACKUP RETENTION — where gene backups live and how they're named
+# ═══════════════════════════════════════════════════════════════
+# Each entry: (subdir under genes/, regex matching backup files whose first
+# group is the gene name). These MUST mirror the writers exactly so GC only
+# ever touches genuine backup files and never a live "<name>.py":
+#   * EvolutionLoop._backup_gene → genes/_backup/<name>_YYYYMMDD_HHMMSS.py
+#   * SelfModificationPipeline._stage_backup → genes/.backups/<name>_<unixts>.bak
+_BACKUP_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    ("_backup", re.compile(r"^(?P<gene>.+)_\d{8}_\d{6}\.py$")),
+    (".backups", re.compile(r"^(?P<gene>.+)_\d+\.bak$")),
+]
 
 
 class KernelIntegrityError(Exception):
@@ -189,6 +204,57 @@ class Genome:
         del self.genes[name]
         self._log_event("gene_removed", {"name": name})
         return True
+
+    def gc_backups(self, keep_per_gene: int = 5, max_age_days: Optional[int] = 30) -> int:
+        """Prune gene backup files to a bounded set. Returns count removed.
+
+        For each backup location (see _BACKUP_PATTERNS) and each gene, keep the
+        `keep_per_gene` most recent backups and delete the rest; additionally
+        delete any backup older than `max_age_days` (set None to disable the age
+        rule). Only files matching the backup naming pattern are ever touched —
+        live `<name>.py` gene files are never deleted. Idempotent and defensive:
+        a missing backup dir is a no-op and each unlink is guarded so one bad
+        file can't abort the sweep.
+        """
+        removed = 0
+        cutoff = None if max_age_days is None else time.time() - max_age_days * 86400
+
+        for subdir, pattern in _BACKUP_PATTERNS:
+            backup_dir = self.genes_dir / subdir
+            if not backup_dir.is_dir():
+                continue
+
+            by_gene: dict[str, list[tuple[Path, float]]] = {}
+            for entry in backup_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                m = pattern.match(entry.name)
+                if not m:
+                    continue  # not a backup file — leave it alone
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                by_gene.setdefault(m.group("gene"), []).append((entry, mtime))
+
+            to_delete: set[Path] = set()
+            for files in by_gene.values():
+                files.sort(key=lambda pm: pm[1], reverse=True)  # newest first
+                for path, _ in files[max(keep_per_gene, 0):]:
+                    to_delete.add(path)
+                if cutoff is not None:
+                    for path, mtime in files:
+                        if mtime < cutoff:
+                            to_delete.add(path)
+
+            for path in to_delete:
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+
+        return removed
 
     def mutate_gene(self, name: str, new_source: str, reason: str = "", force: bool = False) -> Gene:
         """Rewrite a gene's source code — the core evolutionary operation.
