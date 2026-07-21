@@ -52,8 +52,15 @@ def validate_gene_name(name: str) -> None:
 # ═══════════════════════════════════════════════════════════════
 # KERNEL INTEGRITY — Files that must NOT be silently mutated
 # ═══════════════════════════════════════════════════════════════
-KERNEL_FILES = {"mutator", "genome", "inspector", "solidify"}
-KERNEL_HASHES: dict[str, str] = {}  # gene_name → sha256_hex
+# Maps kernel name → path relative to Genome.root_dir (the mue/ package dir).
+# The real kernel modules live under evo/, NOT in genes/.
+KERNEL_FILES = {
+    "mutator":   "evo/dna/mutator.py",
+    "genome":    "evo/dna/genome.py",
+    "inspector": "evo/dna/inspector.py",
+    "solidify":  "evo/evolution/solidify.py",
+}
+KERNEL_HASHES: dict[str, str] = {}  # kernel_name → sha256_hex
 
 
 class KernelIntegrityError(Exception):
@@ -130,47 +137,47 @@ class Genome:
         self._base_mutation_count: int = 0  # Persisted across restarts
 
     def seal_kernel(self) -> dict[str, str]:
-        """Record SHA256 hashes of all KERNEL_FILES. Call once after bootstrap."""
+        """Record SHA256 hashes of the REAL kernel module files. Call once after bootstrap."""
         global KERNEL_HASHES
-        for gene_name in KERNEL_FILES:
-            gene_path = self.genes_dir / f"{gene_name}.py"
-            if gene_path.exists():
-                content = gene_path.read_text(encoding="utf-8")
+        for name, relpath in KERNEL_FILES.items():
+            kernel_path = self.root_dir / relpath
+            if kernel_path.exists():
+                content = kernel_path.read_text(encoding="utf-8")
                 h = hashlib.sha256(content.encode()).hexdigest()
-                KERNEL_HASHES[gene_name] = h
+                KERNEL_HASHES[name] = h
         return dict(KERNEL_HASHES)
 
     def verify_kernel(self) -> tuple[bool, list[str]]:
-        """Check that all KERNEL_FILES match their sealed hashes.
-        Returns (is_intact, list_of_violated_genes).
+        """Check that all sealed kernel files match their sealed hashes.
+        Returns (is_intact, list_of_violated_kernel_names).
         """
         violations = []
-        for gene_name, sealed_hash in KERNEL_HASHES.items():
-            gene_path = self.genes_dir / f"{gene_name}.py"
-            if not gene_path.exists():
-                violations.append(f"{gene_name}: FILE MISSING")
+        for name, sealed_hash in KERNEL_HASHES.items():
+            kernel_path = self.root_dir / KERNEL_FILES[name]
+            if not kernel_path.exists():
+                violations.append(f"{name}: FILE MISSING")
                 continue
             current = hashlib.sha256(
-                gene_path.read_text(encoding="utf-8").encode()
+                kernel_path.read_text(encoding="utf-8").encode()
             ).hexdigest()
             if current != sealed_hash:
                 violations.append(
-                    f"{gene_name}: hash mismatch (sealed={sealed_hash[:12]}..., current={current[:12]}...)"
+                    f"{name}: hash mismatch (sealed={sealed_hash[:12]}..., current={current[:12]}...)"
                 )
         return len(violations) == 0, violations
 
     def is_kernel_intact(self, gene_name: str) -> bool:
-        """Check if a specific gene's hash matches the sealed kernel hash."""
+        """Check if a specific kernel file's hash matches the sealed kernel hash."""
         validate_gene_name(gene_name)
         if gene_name not in KERNEL_FILES:
             return True  # Non-kernel genes aren't protected
         if gene_name not in KERNEL_HASHES:
             return True  # Not yet sealed — allow (bootstrap phase)
-        gene_path = self.genes_dir / f"{gene_name}.py"
-        if not gene_path.exists():
+        kernel_path = self.root_dir / KERNEL_FILES[gene_name]
+        if not kernel_path.exists():
             return False
         current = hashlib.sha256(
-            gene_path.read_text(encoding="utf-8").encode()
+            kernel_path.read_text(encoding="utf-8").encode()
         ).hexdigest()
         return current == KERNEL_HASHES[gene_name]
 
@@ -250,12 +257,12 @@ class Genome:
             old_mutation_count = old_gene.mutation_count
             old_fitness = old_gene.fitness
 
-        # KERNEL INTEGRITY: reject mutation if kernel hash doesn't match
+        # KERNEL INTEGRITY: reject mutation if the REAL kernel file's hash doesn't match
         if name in KERNEL_FILES and name in KERNEL_HASHES and not force:
-            gene_path = self.genes_dir / f"{name}.py"
-            if gene_path.exists():
+            kernel_path = self.root_dir / KERNEL_FILES[name]
+            if kernel_path.exists():
                 current_hash = hashlib.sha256(
-                    gene_path.read_text(encoding="utf-8").encode()
+                    kernel_path.read_text(encoding="utf-8").encode()
                 ).hexdigest()
                 if current_hash != KERNEL_HASHES[name]:
                     raise KernelIntegrityError(
