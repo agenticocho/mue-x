@@ -13,18 +13,94 @@ agent's core — the genes that control evolution itself must remain trustworthy
 import ast
 import hashlib
 import json
+import os
+import re
 import sys
+import tempfile
+import time
+import warnings
 import importlib.util
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically: temp file in same dir, fsync, os.replace.
+
+    A crash mid-write can never leave a partial/corrupt file at ``path``:
+    the content is fully written and fsync'd to a sibling temp file, then
+    atomically renamed over the target. The temp file is cleaned up on error.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+# ═══════════════════════════════════════════════════════════════
+# GENE NAME SANITIZATION — Prevent path traversal in write paths
+# ═══════════════════════════════════════════════════════════════
+GENE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class InvalidGeneNameError(ValueError):
+    """Raised when a gene name is not a safe identifier / could escape genes_dir."""
+    pass
+
+
+def validate_gene_name(name: str) -> None:
+    """Reject gene names that could escape genes_dir via path traversal.
+
+    A safe gene name is a Python-identifier-like token; this blocks '..', '/',
+    '\\', spaces, and absolute paths so `genes_dir / f"{name}.py"` cannot
+    resolve outside genes_dir.
+    """
+    if not isinstance(name, str) or not name:
+        raise InvalidGeneNameError(f"Invalid gene name: {name!r} (empty/non-str)")
+    if not GENE_NAME_RE.match(name):
+        raise InvalidGeneNameError(
+            f"Invalid gene name: {name!r} (must match {GENE_NAME_RE.pattern}; "
+            f"rejects '..', '/', '\\', spaces, absolute paths)"
+        )
+
+
 # ═══════════════════════════════════════════════════════════════
 # KERNEL INTEGRITY — Files that must NOT be silently mutated
 # ═══════════════════════════════════════════════════════════════
-KERNEL_FILES = {"mutator", "genome", "inspector", "solidify"}
-KERNEL_HASHES: dict[str, str] = {}  # gene_name → sha256_hex
+# Maps kernel name → path relative to Genome.root_dir (the mue/ package dir).
+# The real kernel modules live under evo/, NOT in genes/.
+KERNEL_FILES = {
+    "mutator":   "evo/dna/mutator.py",
+    "genome":    "evo/dna/genome.py",
+    "inspector": "evo/dna/inspector.py",
+    "solidify":  "evo/evolution/solidify.py",
+}
+KERNEL_HASHES: dict[str, str] = {}  # kernel_name → sha256_hex
+
+# ═══════════════════════════════════════════════════════════════
+# BACKUP RETENTION — where gene backups live and how they're named
+# ═══════════════════════════════════════════════════════════════
+# Each entry: (subdir under genes/, regex matching backup files whose first
+# group is the gene name). These MUST mirror the writers exactly so GC only
+# ever touches genuine backup files and never a live "<name>.py":
+#   * EvolutionLoop._backup_gene → genes/_backup/<name>_YYYYMMDD_HHMMSS.py
+#   * SelfModificationPipeline._stage_backup → genes/.backups/<name>_<unixts>.bak
+_BACKUP_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    ("_backup", re.compile(r"^(?P<gene>.+)_\d{8}_\d{6}\.py$")),
+    (".backups", re.compile(r"^(?P<gene>.+)_\d+\.bak$")),
+]
 
 
 class KernelIntegrityError(Exception):
@@ -47,6 +123,7 @@ class Gene:
 
     @classmethod
     def from_file(cls, path: Path) -> "Gene":
+        validate_gene_name(path.stem)
         content = path.read_text(encoding="utf-8")
         h = hashlib.sha256(content.encode()).hexdigest()[:16]
         try:
@@ -63,9 +140,10 @@ class Gene:
 
     @classmethod
     def from_source(cls, name: str, source: str, save_dir: Path) -> "Gene":
+        validate_gene_name(name)
         save_dir.mkdir(parents=True, exist_ok=True)
         path = save_dir / f"{name}.py"
-        path.write_text(source, encoding="utf-8")
+        _atomic_write_text(path, source)
         return cls.from_file(path)
 
 
@@ -99,46 +177,47 @@ class Genome:
         self._base_mutation_count: int = 0  # Persisted across restarts
 
     def seal_kernel(self) -> dict[str, str]:
-        """Record SHA256 hashes of all KERNEL_FILES. Call once after bootstrap."""
+        """Record SHA256 hashes of the REAL kernel module files. Call once after bootstrap."""
         global KERNEL_HASHES
-        for gene_name in KERNEL_FILES:
-            gene_path = self.genes_dir / f"{gene_name}.py"
-            if gene_path.exists():
-                content = gene_path.read_text(encoding="utf-8")
+        for name, relpath in KERNEL_FILES.items():
+            kernel_path = self.root_dir / relpath
+            if kernel_path.exists():
+                content = kernel_path.read_text(encoding="utf-8")
                 h = hashlib.sha256(content.encode()).hexdigest()
-                KERNEL_HASHES[gene_name] = h
+                KERNEL_HASHES[name] = h
         return dict(KERNEL_HASHES)
 
     def verify_kernel(self) -> tuple[bool, list[str]]:
-        """Check that all KERNEL_FILES match their sealed hashes.
-        Returns (is_intact, list_of_violated_genes).
+        """Check that all sealed kernel files match their sealed hashes.
+        Returns (is_intact, list_of_violated_kernel_names).
         """
         violations = []
-        for gene_name, sealed_hash in KERNEL_HASHES.items():
-            gene_path = self.genes_dir / f"{gene_name}.py"
-            if not gene_path.exists():
-                violations.append(f"{gene_name}: FILE MISSING")
+        for name, sealed_hash in KERNEL_HASHES.items():
+            kernel_path = self.root_dir / KERNEL_FILES[name]
+            if not kernel_path.exists():
+                violations.append(f"{name}: FILE MISSING")
                 continue
             current = hashlib.sha256(
-                gene_path.read_text(encoding="utf-8").encode()
+                kernel_path.read_text(encoding="utf-8").encode()
             ).hexdigest()
             if current != sealed_hash:
                 violations.append(
-                    f"{gene_name}: hash mismatch (sealed={sealed_hash[:12]}..., current={current[:12]}...)"
+                    f"{name}: hash mismatch (sealed={sealed_hash[:12]}..., current={current[:12]}...)"
                 )
         return len(violations) == 0, violations
 
     def is_kernel_intact(self, gene_name: str) -> bool:
-        """Check if a specific gene's hash matches the sealed kernel hash."""
+        """Check if a specific kernel file's hash matches the sealed kernel hash."""
+        validate_gene_name(gene_name)
         if gene_name not in KERNEL_FILES:
             return True  # Non-kernel genes aren't protected
         if gene_name not in KERNEL_HASHES:
             return True  # Not yet sealed — allow (bootstrap phase)
-        gene_path = self.genes_dir / f"{gene_name}.py"
-        if not gene_path.exists():
+        kernel_path = self.root_dir / KERNEL_FILES[gene_name]
+        if not kernel_path.exists():
             return False
         current = hashlib.sha256(
-            gene_path.read_text(encoding="utf-8").encode()
+            kernel_path.read_text(encoding="utf-8").encode()
         ).hexdigest()
         return current == KERNEL_HASHES[gene_name]
 
@@ -147,6 +226,14 @@ class Genome:
         # M1 FIX: Don't clear before scanning — only remove genes whose files vanished
         scanned_names: set[str] = set()
         for py_file in self.genes_dir.rglob("*.py"):
+            try:
+                validate_gene_name(py_file.stem)
+            except InvalidGeneNameError:
+                warnings.warn(
+                    f"Skipping gene file with unsafe name: {py_file.name}",
+                    stacklevel=2,
+                )
+                continue
             gene = Gene.from_file(py_file)
             self.genes[gene.name] = gene
             scanned_names.add(gene.name)
@@ -175,12 +262,14 @@ class Genome:
         return len(scanned_names)
 
     def add_gene(self, name: str, source: str) -> Gene:
+        validate_gene_name(name)
         gene = Gene.from_source(name, source, self.genes_dir)
         self.genes[name] = gene
         self._log_event("gene_added", {"name": name, "hash": gene.content_hash})
         return gene
 
     def remove_gene(self, name: str) -> bool:
+        validate_gene_name(name)
         if name not in self.genes:
             return False
         gene = self.genes[name]
@@ -190,6 +279,57 @@ class Genome:
         self._log_event("gene_removed", {"name": name})
         return True
 
+    def gc_backups(self, keep_per_gene: int = 5, max_age_days: Optional[int] = 30) -> int:
+        """Prune gene backup files to a bounded set. Returns count removed.
+
+        For each backup location (see _BACKUP_PATTERNS) and each gene, keep the
+        `keep_per_gene` most recent backups and delete the rest; additionally
+        delete any backup older than `max_age_days` (set None to disable the age
+        rule). Only files matching the backup naming pattern are ever touched —
+        live `<name>.py` gene files are never deleted. Idempotent and defensive:
+        a missing backup dir is a no-op and each unlink is guarded so one bad
+        file can't abort the sweep.
+        """
+        removed = 0
+        cutoff = None if max_age_days is None else time.time() - max_age_days * 86400
+
+        for subdir, pattern in _BACKUP_PATTERNS:
+            backup_dir = self.genes_dir / subdir
+            if not backup_dir.is_dir():
+                continue
+
+            by_gene: dict[str, list[tuple[Path, float]]] = {}
+            for entry in backup_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                m = pattern.match(entry.name)
+                if not m:
+                    continue  # not a backup file — leave it alone
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                by_gene.setdefault(m.group("gene"), []).append((entry, mtime))
+
+            to_delete: set[Path] = set()
+            for files in by_gene.values():
+                files.sort(key=lambda pm: pm[1], reverse=True)  # newest first
+                for path, _ in files[max(keep_per_gene, 0):]:
+                    to_delete.add(path)
+                if cutoff is not None:
+                    for path, mtime in files:
+                        if mtime < cutoff:
+                            to_delete.add(path)
+
+            for path in to_delete:
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+
+        return removed
+
     def mutate_gene(self, name: str, new_source: str, reason: str = "", force: bool = False) -> Gene:
         """Rewrite a gene's source code — the core evolutionary operation.
 
@@ -197,6 +337,7 @@ class Genome:
         before mutation. If the file has been tampered with outside the approved
         path, mutation is rejected unless force=True.
         """
+        validate_gene_name(name)
         old_hash = None
         old_mutation_count = 0
         old_fitness = 0.0
@@ -207,12 +348,12 @@ class Genome:
             old_mutation_count = old_gene.mutation_count
             old_fitness = old_gene.fitness
 
-        # KERNEL INTEGRITY: reject mutation if kernel hash doesn't match
+        # KERNEL INTEGRITY: reject mutation if the REAL kernel file's hash doesn't match
         if name in KERNEL_FILES and name in KERNEL_HASHES and not force:
-            gene_path = self.genes_dir / f"{name}.py"
-            if gene_path.exists():
+            kernel_path = self.root_dir / KERNEL_FILES[name]
+            if kernel_path.exists():
                 current_hash = hashlib.sha256(
-                    gene_path.read_text(encoding="utf-8").encode()
+                    kernel_path.read_text(encoding="utf-8").encode()
                 ).hexdigest()
                 if current_hash != KERNEL_HASHES[name]:
                     raise KernelIntegrityError(
@@ -237,7 +378,7 @@ class Genome:
         """Register a validated gene combination."""
         self.capsules[capsule.name] = capsule
         caps_path = self.capsules_dir / f"{capsule.name}.json"
-        caps_path.write_text(json.dumps({
+        _atomic_write_text(caps_path, json.dumps({
             "name": capsule.name,
             "description": capsule.description,
             "gene_names": capsule.gene_names,

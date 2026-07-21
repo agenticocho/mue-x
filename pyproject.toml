@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mue-x"
+description = "MUE-X — a self-evolving AI agent that rewrites its own brain."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "KorroAi" }]
+requires-python = ">=3.11"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+api = ["fastapi>=0.100.0", "uvicorn>=0.22.0"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+mue = "mue.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "mue.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["mue*"]
+exclude = ["tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["mue"]
+python_files = ["test_*.py"]

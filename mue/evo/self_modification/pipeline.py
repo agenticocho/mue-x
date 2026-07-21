@@ -25,6 +25,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from mue.evo.dna.genome import validate_gene_name, _atomic_write_text
+from mue.evo.dna.sandbox import RESOURCE_LIMIT_PREAMBLE, build_sandbox_env
+
 
 @dataclass
 class PipelineStage:
@@ -208,6 +211,7 @@ class SelfModificationPipeline:
     def _stage_backup(self, result: PipelineResult) -> PipelineStage:
         """Stage 0: Create a backup copy of the current gene file."""
         t0 = time.time()
+        validate_gene_name(result.gene_name)
         gene_path = self.genes_dir / f"{result.gene_name}.py"
 
         if not gene_path.exists():
@@ -221,7 +225,7 @@ class SelfModificationPipeline:
 
         timestamp = int(time.time())
         backup_path = backup_dir / f"{result.gene_name}_{timestamp}.bak"
-        backup_path.write_text(result.source_before, encoding="utf-8")
+        _atomic_write_text(backup_path, result.source_before)
 
         result.backup_path = str(backup_path)
         result.rollback_hash = hashlib.sha256(
@@ -366,6 +370,7 @@ except Exception as e:
                 [sys.executable, "-c", test_script],
                 capture_output=True, text=True, timeout=15,
                 cwd=str(self.genes_dir.parent),
+                env=build_sandbox_env(extra_pythonpath=str(self.genes_dir.parent)),
             )
 
             if proc.returncode != 0 or "IMPORT_OK" not in proc.stdout:
@@ -438,9 +443,11 @@ except Exception as e:
                 tmp.write(result.source_after)
                 tmp_path = tmp.name
 
-            # Build test runner
+            # Build test runner. This stage actually EXECUTES gene code, so it
+            # is bounded by RESOURCE_LIMIT_PREAMBLE (CPU/mem/file/fd, POSIX) and
+            # run under a sanitized env below. Network egress is NOT blocked.
             test_names_repr = repr(test_funcs)
-            test_script = f"""
+            test_script = RESOURCE_LIMIT_PREAMBLE + f"""
 import sys, traceback
 sys.path.insert(0, {str(self.genes_dir.parent)!r})
 
@@ -471,6 +478,7 @@ except Exception as e:
                 [sys.executable, "-c", test_script],
                 capture_output=True, text=True, timeout=30,
                 cwd=str(self.genes_dir.parent),
+                env=build_sandbox_env(extra_pythonpath=str(self.genes_dir.parent)),
             )
 
             stdout = proc.stdout.strip()
@@ -535,6 +543,7 @@ except Exception as e:
         """Stage 5: Write the new source code to the actual gene file."""
         t0 = time.time()
 
+        validate_gene_name(result.gene_name)
         gene_path = self.genes_dir / f"{result.gene_name}.py"
 
         try:
@@ -545,7 +554,18 @@ except Exception as e:
                     error=f"Security guard blocked write to {gene_path}"
                 )
 
-            gene_path.write_text(result.source_after, encoding="utf-8")
+            # AST dangerous-call gate: never write code that invokes shell/exec
+            # primitives. Failing here (before any write) triggers rollback.
+            from mue.evo.evolution.solidify import _find_dangerous_calls
+            violations = _find_dangerous_calls(result.source_after)
+            if violations:
+                return PipelineStage(
+                    name="replace", passed=False,
+                    error="rejected dangerous calls: " + "; ".join(violations),
+                    duration_ms=(time.time() - t0) * 1000,
+                )
+
+            _atomic_write_text(gene_path, result.source_after)
 
             # S7 FIX: Update genome stats so mutation counts and fitness stay accurate
             if self.genome:
@@ -570,8 +590,9 @@ except Exception as e:
         """Restore the original source from backup."""
         if result.backup_path and Path(result.backup_path).exists():
             try:
+                validate_gene_name(result.gene_name)
                 gene_path = self.genes_dir / f"{result.gene_name}.py"
-                gene_path.write_text(result.source_before, encoding="utf-8")
+                _atomic_write_text(gene_path, result.source_before)
                 # Also mark the rollback
                 rollback_stage = PipelineStage(
                     name="rollback", passed=True,
